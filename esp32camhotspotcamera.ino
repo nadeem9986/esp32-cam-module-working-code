@@ -1,6 +1,7 @@
 #include <WiFi.h>
 #include "esp_camera.h"
 #include <WebServer.h>
+#include "esp_http_server.h"
 
 // Wi-Fi hotspot credentials live in credentials.h (git-ignored).
 // Copy credentials.example.h to credentials.h and set your own values.
@@ -109,9 +110,12 @@ void handleRoot() {
       </head>
       <body>
         <h1>ESP32-CAM Live</h1>
-        <img src="/stream"><br>
+        <img id="cam"><br>
         <button onclick="toggleLED()">Toggle Light</button>
         <script>
+          // Stream runs on the concurrent httpd server on port 81, so this
+          // page (port 80) stays responsive while the video is playing.
+          document.getElementById('cam').src = 'http://' + location.hostname + ':81/stream';
           function toggleLED() {
             fetch('/led', { method: 'POST' });
           }
@@ -122,32 +126,53 @@ void handleRoot() {
   server.send(200, "text/html", html);
 }
 
-void handleStream() {
+// MJPEG stream on esp_http_server (own task per connection), so an open
+// stream no longer blocks the WebServer on port 80: the LED button and page
+// reloads keep working while watching, and a dropped client is detected on
+// the next failed chunk write instead of freezing the whole camera.
+static esp_err_t streamHandler(httpd_req_t *req) {
   if (!cameraReady) {
-    server.send(503, "text/plain", "Camera unavailable");
-    return;
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera unavailable");
   }
 
-  WiFiClient client = server.client();
-  String response = "HTTP/1.1 200 OK\r\n";
-  response += "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
-  server.sendContent(response);
+  esp_err_t res = httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
+  if (res != ESP_OK) return res;
 
+  static const char *PART_HEADER = "--frame\r\nContent-Type: image/jpeg\r\n\r\n";
   int failures = 0;
-  while (client.connected()) {
+  while (true) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) {
       Serial.println("Camera capture failed");
       if (++failures >= 10) break;  // give up instead of spinning forever
-      delay(100);                   // yield, or the watchdog resets the board
+      vTaskDelay(pdMS_TO_TICKS(100));
       continue;
     }
     failures = 0;
-    response = "--frame\r\nContent-Type: image/jpeg\r\n\r\n";
-    server.sendContent(response);
-    server.sendContent((const char *)fb->buf, fb->len);
-    server.sendContent("\r\n");
+    res = httpd_resp_send_chunk(req, PART_HEADER, strlen(PART_HEADER));
+    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
+    if (res == ESP_OK) res = httpd_resp_send_chunk(req, "\r\n", 2);
     esp_camera_fb_return(fb);
+    if (res != ESP_OK) break;  // client disconnected
+  }
+  return res;
+}
+
+void startStreamServer() {
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.server_port = 81;
+
+  httpd_handle_t streamServer = NULL;
+  if (httpd_start(&streamServer, &config) == ESP_OK) {
+    httpd_uri_t streamUri = {};
+    streamUri.uri = "/stream";
+    streamUri.method = HTTP_GET;
+    streamUri.handler = streamHandler;
+    streamUri.user_ctx = NULL;
+    httpd_register_uri_handler(streamServer, &streamUri);
+    Serial.println("Stream server started on port 81");
+  } else {
+    Serial.println("Stream server failed to start");
   }
 }
 
@@ -167,10 +192,10 @@ void setup() {
   digitalWrite(LED_GPIO, LOW);
 
   server.on("/", handleRoot);
-  server.on("/stream", HTTP_GET, handleStream);
   server.on("/led", HTTP_POST, handleLED);
 
   server.begin();
+  startStreamServer();
 }
 
 void loop() {
