@@ -39,7 +39,11 @@ void setupWiFi() {
 }
 
 void setupCamera() {
-  camera_config_t config;
+  // Zero the whole struct first. The driver reads fb_location, grab_mode, sccb_i2c_port and
+  // jpeg_buffer_size too, and this sketch never set them, so they used to hold whatever was
+  // on the stack: a garbage fb_location can put an SVGA frame buffer in DRAM instead of PSRAM
+  // and a garbage sccb_i2c_port can point the sensor bus at a port that does not exist.
+  camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer   = LEDC_TIMER_0;
   config.pin_d0       = Y2_GPIO_NUM;
@@ -64,6 +68,10 @@ void setupCamera() {
   config.frame_size = FRAMESIZE_SVGA;      // 800x600 (clearer)
   config.jpeg_quality = 8;                 // Better quality
   config.fb_count = 2;
+  config.fb_location = CAMERA_FB_IN_PSRAM; // SVGA JPEG frames do not fit in internal DRAM
+  config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+  config.sccb_i2c_port = 0;                // 0 = the camera's own SCCB bus
+  config.jpeg_buffer_size = 0;             // 0 = the driver default
 
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
