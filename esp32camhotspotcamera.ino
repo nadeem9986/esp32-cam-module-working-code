@@ -6,6 +6,7 @@
 // Wi-Fi hotspot credentials live in credentials.h (git-ignored).
 // Copy credentials.example.h to credentials.h and set your own values.
 #include "credentials.h"
+#include "led_state.h"
 #define SSID WIFI_SSID
 #define PWD  WIFI_PASSWORD
 #define LED_GPIO 4
@@ -185,10 +186,15 @@ void startStreamServer() {
 }
 
 void handleLED() {
-  ledState = !ledState;
+  // The rover controller calls GET /led?state=0|1 and parses {"flash":true|false}, so the
+  // endpoint answers in JSON and honours an explicit state. A call with no state (this page's
+  // own button, or a plain curl) still toggles.
+  const bool hasState = server.hasArg("state");
+  const long stateParam = hasState ? server.arg("state").toInt() : 0;
+  ledState = led::nextLedState(ledState, hasState, stateParam);
   digitalWrite(LED_GPIO, ledState ? HIGH : LOW);
   Serial.println(ledState ? "LED ON" : "LED OFF");
-  server.send(200, "text/plain", ledState ? "ON" : "OFF");
+  server.send(200, "application/json", led::jsonBody(ledState));
 }
 
 void setup() {
@@ -200,6 +206,7 @@ void setup() {
   digitalWrite(LED_GPIO, LOW);
 
   server.on("/", handleRoot);
+  server.on("/led", HTTP_GET, handleLED);
   server.on("/led", HTTP_POST, handleLED);
 
   server.begin();
