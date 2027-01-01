@@ -185,6 +185,35 @@ void startStreamServer() {
   }
 }
 
+// The rover controller page is served from a different origin (the rover's own AP), so any
+// response its JavaScript reads needs an explicit CORS header. Without one the browser rejects
+// the fetch and the UI silently falls back, which is how both the flash button and the AI
+// detect loop failed even when the request itself reached this sketch.
+static void sendCorsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+// One JPEG for the rover's AI detect loop, which fetches /capture every frame it analyses.
+void handleCapture() {
+  if (!cameraReady) {
+    sendCorsHeaders();
+    server.send(503, "text/plain", "camera unavailable");
+    return;
+  }
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) {
+    sendCorsHeaders();
+    server.send(503, "text/plain", "capture failed");
+    return;
+  }
+  sendCorsHeaders();
+  server.sendHeader("Cache-Control", "no-store");
+  server.send_P(200, "image/jpeg", (const char *)fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+}
+
 void handleLED() {
   // The rover controller calls GET /led?state=0|1 and parses {"flash":true|false}, so the
   // endpoint answers in JSON and honours an explicit state. A call with no state (this page's
@@ -194,6 +223,7 @@ void handleLED() {
   ledState = led::nextLedState(ledState, hasState, stateParam);
   digitalWrite(LED_GPIO, ledState ? HIGH : LOW);
   Serial.println(ledState ? "LED ON" : "LED OFF");
+  sendCorsHeaders();
   server.send(200, "application/json", led::jsonBody(ledState));
 }
 
@@ -208,6 +238,7 @@ void setup() {
   server.on("/", handleRoot);
   server.on("/led", HTTP_GET, handleLED);
   server.on("/led", HTTP_POST, handleLED);
+  server.on("/capture", HTTP_GET, handleCapture);
 
   server.begin();
   startStreamServer();
